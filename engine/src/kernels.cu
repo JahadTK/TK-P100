@@ -2249,8 +2249,20 @@ void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* co
         }
         k_gdn_pf_norm_own<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, y32, nk, nv, eps);
     } else {
-        k_gdn_pf_rec<<<nv * GDN_Q, GDN_PF_THREADS, 0, s>>>(xc, ab, dt, a, S, y32, sq, nk, nv, vmap, C);
-        k_gdn_pf_norm<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, sq, y32, nk, nv, eps);
+        // FNX_PF_GDN_SPLIT=1 (qwen4-dev): k_gdn_pf_rec_s on twice the blocks, the warps' square sums in chw (the sub-chunk path's work buffer,
+        // gdn_prompt_work_floats(C, nv) >= C nv GDN_Q GDN_PF_GW floats)
+        static const bool split = [] {
+            const bool v = env_int("FNX_PF_GDN_SPLIT", 0) != 0;
+            if (v) std::fprintf(stderr, "fnx: FNX_PF_GDN_SPLIT 1: the prompt path's recurrent core on twice the blocks\n");
+            return v;
+        }();
+        if (split && gdn_prompt_work_floats(C, nv) >= (size_t) C * nv * GDN_Q * GDN_PF_GW) {
+            k_gdn_pf_rec_s<2, 16><<<nv * GDN_Q * 2, GDN_PF_THREADS / 2, 0, s>>>(xc, ab, dt, a, S, y32, chw, nk, nv, vmap, C);
+            k_gdn_pf_norm_w<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, chw, y32, nk, nv, eps);
+        } else {
+            k_gdn_pf_rec<<<nv * GDN_Q, GDN_PF_THREADS, 0, s>>>(xc, ab, dt, a, S, y32, sq, nk, nv, vmap, C);
+            k_gdn_pf_norm<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, sq, y32, nk, nv, eps);
+        }
     }
     ck_launch("gdn_prompt");
 }
