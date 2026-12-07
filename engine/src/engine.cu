@@ -1731,8 +1731,22 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     // the shared expert (rows P + t of part): its gate|up in the router's launch and its swiglu and down in the routed
     // gate|up's (Q4_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
     // FNX_SH_IN=0 (q4x_patch.py): Q4_K layers take the row path like the others (the P100 row kernel knows Q4_K now)
-    static const bool sh_in_q4k = env_int("FNX_SH_IN", 1) != 0;
+    static const int sh_in_v = [] {
+        const int v = (int) env_int("FNX_SH_IN", 1);
+        if (v < 0 || v > 2) throw std::runtime_error("FNX_SH_IN: 0 (the second stream), 1 (Q4_K layers on k_moe_gu_q4k) or 2 (the rows path, no second stream)");
+        if (v == 2) std::fprintf(stderr, "fnx: FNX_SH_IN 2: the shared expert in the router's and the routed gate|up's launches (no second stream)\n");
+        return v;
+    }();
+    static const bool sh_in_q4k = sh_in_v == 1;
     const bool sh_in = sh_in_q4k && L.gu_e.type == T_Q4_K && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
+    // FNX_SH_IN=2 (qwen4-dev, fusion F1): the plain rows path only (no expert cache, no latent, no prefetch probe on the second stream)
+    // FNX_SH_IN_MAX_T: FNX_SH_IN=2 only in windows of up to this many rows (default 16, every window): a wide window's shared down rides
+    // longer in the gate|up launch than the second stream took beside the router (q26: fresh +2.6%, edit -0.3 to -0.5% on 2 cards)
+    static const int sh_in_max_t = (int) env_int("FNX_SH_IN_MAX_T", MAXT);
+    const bool sh_in2 = sh_in_v == 2 && T <= sh_in_max_t && !sh_in && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF && ffs <= 512 && b.xh16 && !lat &&
+                        !cache_live() && !(prefetch_ && T >= prefetch_min_t_) &&
+                        (L.gu_e.type == T_Q4_K || L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q6_KH || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q8_0 ||
+                         L.gu_e.type == T_Q4_0);
     // FNX_RR_ORDER (idea 60): 0 the branch launched before the router; 1 forked before it but launched after it (the router's
     // blocks get the SMs first); 2 forked after the router's end
     static const int rr_order = [] {
@@ -1741,7 +1755,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         if (o) std::fprintf(stderr, "fnx: FNX_RR_ORDER %d: the shared expert's branch after the router%s\n", o, o == 1 ? "'s launch" : "");
         return o;
     }();
-    if (!sh_in && rr_order < 2) ck(cudaEventRecord(b.fork, b.st), "fork");
+    if (!sh_in && !sh_in2 && rr_order < 2) ck(cudaEventRecord(b.fork, b.st), "fork");
     const auto shared_branch = [&] {
         ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
         q8s_gemv(L.sh_gu.s, 2 * ffs, N, b.xq, b.sh_gu, 2 * ffs, T, b.st2);
@@ -1756,7 +1770,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         }
         ck(cudaEventRecord(b.join, b.st2), "join");
     };
-    if (!sh_in && rr_order == 0) shared_branch();
+    if (!sh_in && !sh_in2 && rr_order == 0) shared_branch();
     const int lyr = (int) (&L - w.L.data());
     // experts in RAM: the router's last block plans this window's slots (the prefetch probe scores the picks against
     // the slots as they were, so with it the plan runs after, in moe_cache)
@@ -1827,10 +1841,10 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     if (!over && (fold & 8) && (fold & 2) && !lat && !sh_in && b.xh16) rt.xh = b.xh16;
     prof_mark(b, PK_ROUTER);
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
-                 lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, &rt);
+                 lyr, b.cache_list, (sh_in || sh_in2) ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, &rt);
     if (lat) lat_rows(b.jobs_gu, b.njobs, L.lat_lab, b.st);   // edge0_patch.py: gate|up reads row t * LAT_G + label
-    if (!sh_in && rr_order == 2) ck(cudaEventRecord(b.fork, b.st), "fork");
-    if (!sh_in && rr_order > 0) shared_branch();
+    if (!sh_in && !sh_in2 && rr_order == 2) ck(cudaEventRecord(b.fork, b.st), "fork");
+    if (!sh_in && !sh_in2 && rr_order > 0) shared_branch();
     if (const int l = lyr; l >= 0 && l < NL) {
         if (b.route_cnt) route_count(b.topi, P, b.route_cnt + (size_t) l * NEXP, b.st);
         if (b.route_trace) fnx::route_trace(b.topi, P, l, b.route_trace, b.route_trace_len, b.route_trace_cap, b.st);
@@ -1929,7 +1943,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     else if (b.xh16) {
         if (lat) lat_in();
         else if (!rt.xh) p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
-        p100_moe_rows(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, Tr, gx, b.gu, b.st);
+        if (sh_in2)
+            p100_moe_rows_sh(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, Tr, gx, b.gu, b.st, L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N, T);
+        else p100_moe_rows(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, Tr, gx, b.gu, b.st);
     } else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
     if (!over) prof_mark(b, PK_DOWN);
     if (over) {
@@ -1954,7 +1970,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         }
     }
     prof_mark(b, PK_JOIN);
-    if (!sh_in) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
+    if (!sh_in && !sh_in2) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
     // FNX_PREFETCH: this layer's experts done with, the next layer's guessed ones take slots and the copier copies them while its
     // attention half runs (a layer that takes the same path: its window waits for them before its first phase)
     if (prefetch_ && T >= prefetch_min_t_ && over && dma && !sh_in && lyr + 1 < NL && (!sh_in_q4k || w.L[(size_t) lyr + 1].gu_e.type != T_Q4_K)) {
