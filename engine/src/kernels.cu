@@ -2730,6 +2730,19 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
     // for its one use, q/k/v (8192 rows and more): fewer kernels to compile
     if constexpr (SEG) {
         if (rows < 8192) throw std::runtime_error("q8s_gemv_segs: compiled for 8192 rows or more (q, k and v)");
+        // FNX_Q8S_SEG_TWO=1 (qwen4-dev): a wide window in two launches (8 rows, then the rest), as the plain path below
+        static const bool seg_two = [] {
+            const bool v = env_int("FNX_Q8S_SEG_TWO", 0) != 0;
+            if (v) std::fprintf(stderr, "fnx: FNX_Q8S_SEG_TWO 1: the segmented q8s of a wide window in two launches\n");
+            return v;
+        }();
+        if (seg_two && T >= FNX_Q8S_TWO_T) {
+            Q8Segs h = g;
+            for (int i = 0; i < Q8S_SEGS; ++i) h.out[i] += (size_t) 8 * g.stride[i];
+            q8s_run<SEG>(g, rows, cols, y, 8, st);
+            q8s_run<SEG>(h, rows, cols, (const char*) y + (size_t) 8 * (cols / 32) * sizeof(block_q8_1), T - 8, st);
+            return;
+        }
         if (T <= 6) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
         else q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
     } else {
