@@ -355,6 +355,9 @@ void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njo
 bool p100_rows_on();
 void p100_f32_f16(const float* x, size_t n, uint16_t* out, void* st);
 void p100_moe_rows(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, void* st);
+// FNX_SH_IN=2 (qwen4-dev): the same (phase 0) with the shared expert's swiglu and down (sh_gu: the router launch's gate|up rows) into sh_out
+void p100_moe_rows_sh(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, void* st,
+                      const Q8S& sh_down, int sh_ffs, const float* sh_gu, float* sh_out, int sh_t);
 // T rows of [gate (ffs) | up (ffs)] -> silu(gate) * up as q8_1 rows of ffs (the shared expert)
 void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st);
 // the weighted sum of the expert rows, read by the ring in place of x when part is not null
