@@ -800,6 +800,16 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // ROUND_MS, a verify row DRAFT_ROW_MS more and a draft call after d1 DRAFT_CALL_MS (Q4, lab, 2026-10-25, prose with
     // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K
     const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
+    // FNX_LOOKUP_FULL (qwen4-dev): a lookup round drafts the match's whole continuation, up to LK_, not only as far as the match reaches
+    // back (an edit right after a changed token has a short match behind it and a long run ahead): 1 always, 2 after a lookup round
+    // whose drafts all stood. Drafts only, the verify decides
+    static const int lookup_full = [] {
+        const int v = (int) env_int("FNX_LOOKUP_FULL", 0);
+        if (v < 0 || v > 2) throw std::runtime_error("FNX_LOOKUP_FULL: 0, 1 (always) or 2 (after a lookup round that all stood)");
+        if (v) std::fprintf(stderr, "fnx: FNX_LOOKUP_FULL %d: lookup drafts run the whole continuation\n", v);
+        return v;
+    }();
+    bool lookup_stood = false;   // FNX_LOOKUP_FULL 2: the last lookup round's drafts all stood
     const auto cost_env = [](const char* name, double dflt) {
         const char* v = std::getenv(name);
         return v ? std::atof(v) : dflt;
@@ -1053,6 +1063,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         ++st.rounds;
         st.drafts_offered += (long) drafts.size();
         st.drafts_accepted += used - 1;
+        if (!mtp_round && !drafts.empty()) lookup_stood = used - 1 == (int) drafts.size();   // FNX_LOOKUP_FULL 2
         ctx.insert(ctx.end(), o.begin(), o.begin() + used);
         x = o[used - 1];
         if (done) break;
@@ -1076,6 +1087,10 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
         int match = -1;
         drafts = lookup(ctx, d1, &match);
+        if (lookup_full && match >= 0 && !drafts.empty() && (lookup_full == 1 || lookup_stood)) {   // FNX_LOOKUP_FULL
+            for (size_t i = (size_t) match + LOOKUP_N + drafts.size(); (int) drafts.size() < LK_ && i < ctx.size() && ctx[i] < Engine::IMAGE_TOK; ++i)
+                drafts.push_back(ctx[i]);
+        }
         qs.assign(drafts.size(), Dist{});
         if (!drafts.empty()) {   // the tokens after d1 follow from it and the context: fixed
             ++st.lookup_rounds;
