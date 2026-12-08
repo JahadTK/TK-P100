@@ -7,7 +7,7 @@ query heads scored on every card over its own K/V positions (no zero-padded head
 (192 / 192 / 128), and the down experts in 32-value blocks on three cards (Q5_K as Q5_1, exact; Q6_K as Q8_0).
 Every expert stays in VRAM. Drafting uses a Qwen4 draft vocabulary
 (`engine/data/draft_vocab_sl_qwen4.bin`: the sl vocabulary plus the 685 tokens that cover 99.5% of Qwen4's own
-output; 3.35% of its tokens could never be drafted before). This version adds our own decode kernels (below).
+output; 3.35% of its tokens could never be drafted before). This version adds the changes listed below.
 
 ![Qwen4-35B-A3B on 3x Tesla P100](docs/images/qwen4-3x.png)
 
@@ -17,25 +17,40 @@ output; 3.35% of its tokens could never be drafted before). This version adds ou
 
 | | fresh | code edits | doc edits | 39K read | first token | write after read |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| this fork, 3 cards | **153.0** | **318.5** | **337.9** | **2189** | 17.7 s | **142.7** |
-| this fork, 2 cards | 139.8 | 289.5 | 315.6 | 1867 | 20.8 s | 131.5 |
+| this fork, 3 cards | **159.8** | **336.9** | **357.4** | **2176** | 17.9 s | **149.2** |
+| this fork, 2 cards | 149.3 | 308.1 | 333.4 | 1897 | 20.5 s | 129.1 |
 | upstream's build, 2 cards | 124.6 | 227.5 | 244.8 | 1780 | 21.8 s | 120.4 |
 
 ## What changed in this version
 
 | tokens/s | previous version | this version | change |
 | --- | ---: | ---: | ---: |
-| fresh text | 133.0 | **153.0** | +15% |
-| code edits | 249.9 | **318.5** | +27% |
-| doc edits | 265.2 | **337.9** | +27% |
-| write after the 39K read | 131.2 | **142.7** | +9% |
-| 4 streams, story (total) | 158.9 | **211.8** | +33% |
-| 4 streams, code (total) | 187.4 | **240.3** | +28% |
+| fresh text | 153.0 | **159.8** | +4% |
+| code edits | 318.5 | **336.9** | +6% |
+| doc edits | 337.9 | **357.4** | +6% |
+| write after the 39K read | 142.7 | **149.2** | +5% |
+| 2 streams, story (total) | 175.6 | **169.5** | -3% |
+| 2 streams, code (total) | 196.8 | **224.5** | +14% |
+| 4 streams, story (total) | 211.8 | **214.5** | +1% |
+| 4 streams, code (total) | 240.3 | **248.5** | +3% |
 
-Reads are unchanged (2189 tokens/s for the 39K prompt); every gain is in writing.
+Prompt reads are within run-to-run noise of the previous version; the gains are in writing. With several conversations at once, one figure is below the previous version: story writing at 2 streams (169.5 against 175.6, −3.5%); every other is at or above it.
 
-The decode kernels added in this version (all exact: same arithmetic in the same order, answers bit-identical to
-the previous version; each is off unless its switch is set):
+New in this version (each off unless its switch is set; answers bit-identical to the previous version):
+
+| switch | what it does |
+| --- | --- |
+| `FNX_SH_IN=2`, `FNX_SH_IN_MAX_T=4` | the shared expert runs inside the routed expert launches (no second stream, no fork and join) for windows of up to 4 rows |
+| `FNX_SFX=1` | lookup drafts from a hashed 3-gram index of the current conversation (only that conversation; adapted from P100 Laboratory, MIT) |
+| `FNX_Q8S_SEG_TWO=1` | attention's q/k/v for wide windows in two launches |
+| `FNX_PF_GDN_SPLIT=1`, `FNX_PF_JOBV=8` | prompt reads: the GDN recurrence on twice the blocks; Q5_K gate/up experts on the two-buffer kernel |
+| `FNX_BATCH_DRAFT=1` | several conversations: every lane's draft steps in one window |
+| `FNX_BATCH_MIN_P=0.7`, `FNX_BATCH_MIN_P_LANES=1` | one conversation on the batch path: its draft chain ends after an unsure draft, as single-conversation drafting does |
+| `FNX_ADMIT_SJF=1` (optional) | several prompts arriving together: the shortest is read first (time to first token in a burst −24%) |
+
+The model file is Unsloth's UD-Q4_K_XL with Qwen's 7 Dec MTP (draft) layer: the same answers, longer drafts that stand.
+
+The decode kernels from the previous version (all exact: same arithmetic in the same order):
 
 | switch | what it does |
 | --- | --- |
@@ -47,27 +62,27 @@ the previous version; each is off unless its switch is set):
 | `FNX_FOLD=15` | with every expert in VRAM, the row kernels' f16 rows come from the router's blocks (a launch less a layer) |
 | `FNX_RING_GRID=16` | three cards: the ring sums on 16 blocks |
 
-![Qwen4-35B-A3B on 3x Tesla P100, several conversations](docs/images/qwen4-3x-streams.png)
+![Several conversations at once](docs/images/qwen4-3x-streams.png)
 
 Several conversations at once (`--batch 4`, 262K context, our own client, distinct prompts per stream; totals in
 tokens/s):
 
 | | story 1 / 2 / 4 streams | code 1 / 2 / 4 streams | 2K / 8K read |
 | --- | ---: | ---: | ---: |
-| this fork, 3 cards | 127.6 / 175.6 / 211.8 | 165.1 / 196.8 / 240.3 | 1595 / 2224 |
-| this fork, 2 cards | 117.5 / 149.5 / 191.0 | 156.6 / 187.9 / 227.2 | 1542 / 1883 |
+| this fork, 3 cards | 127.5 / 169.5 / 214.5 | 184.0 / 224.5 / 248.5 | 1572 / 2204 |
+| this fork, 2 cards | 121.5 / 161.0 / 192.5 | 179.5 / 209.5 / 236.5 | 1560 / 1930 |
 | upstream's build, 2 cards | 106.2 / 136.1 / 148.6 | 140.3 / 163.1 / 184.3 | 1484 / 1810 |
 
 ## Run details
 
 | | |
 | --- | --- |
-| Drafting | the GGUF's NextN layer (`--mtp nextn`), up to 4 drafts, n-gram lookup 15; drafts accepted: 65% on fresh text, 95% on edits, 61% writing after the long read |
+| Drafting | the GGUF's NextN layer (`--mtp nextn`), up to 4 drafts, n-gram lookup 15; drafts accepted: 63% on fresh text, 95% on edits, 63% writing after the long read |
 | Context, K/V cache | 768K, int8 |
 | Experts in VRAM | all of them |
-| VRAM used a card after the set | 15889 / 15889 / 12979 MiB |
-| System RAM (engine) | 34.9 GiB loaded, 36.0 GiB after the set |
-| Load time | 146 s |
+| VRAM used a card after the set | 15879 / 15879 / 12977 MiB |
+| System RAM (engine) | 34.9 GiB loaded, 36.1 GiB after the set |
+| Load time | 141 s from a SATA SSD, 96 s from NVMe |
 | Sampling | greedy (temperature 0); answers identical across every pass |
 
 An earlier build gave different greedy answers in 2 of about 14 three-card runs. This build gave identical answers in
@@ -101,7 +116,7 @@ FNX_PF_ATTN_DEC=0 \
 FNX_PF_CONV=3 \
 FNX_PF_F16ACC=1 \
 FNX_PF_GDN_CHUNK=0 \
-FNX_PF_JOBV=6 \
+FNX_PF_JOBV=8 \
 FNX_PF_LEND=0 \
 FNX_PF_MOE_Q8=0 \
 FNX_PF_PASS=4 \
@@ -124,12 +139,19 @@ FNX_ROUND_MS=27 \
 FNX_ROUTE_PRIOR=0 \
 FNX_ROWS_BT=128 \
 FNX_ROWS_G1=4 \
-FNX_SH_IN=0 \
+FNX_SH_IN=2 \
 FNX_HC_UP8=1 \
 FNX_ROWS_XS=1 \
 FNX_ROWS_SWIGLU=1 \
 FNX_ROUTE_SPLIT=4 \
 FNX_RR_RQ1=1 \
+FNX_SH_IN_MAX_T=4 \
+FNX_PF_GDN_SPLIT=1 \
+FNX_SFX=1 \
+FNX_Q8S_SEG_TWO=1 \
+FNX_BATCH_DRAFT=1 \
+FNX_BATCH_MIN_P=0.7 \
+FNX_BATCH_MIN_P_LANES=1 \
 FNX_RING_GRID=16 \
 CUDA_VISIBLE_DEVICES=0,1,2 \
 build/split/strata-split-3 \
@@ -161,8 +183,9 @@ cmake --build build --target strata-split-3
 Upstream's `bench.py` (fresh text, code and doc edits of a repeated file, a 38.8K-token read and the answer after it),
 one slot, greedy, on one server for every column, so upstream's build and this fork see the same hardware. Clocks are
 the P100's stock boost (1328 MHz), the power limit 175 W, nothing else running, the model loaded from disk. This
-fork's figures are the mean of two clean passes (the two agreed within 1%), 4 Dec 2026; upstream's are one pass the
-same day. Several-stream totals come from our own client (`--batch 4`, distinct prompts per stream); upstream's
+fork's single-conversation figures are the mean of three clean passes (7-8 Dec 2026, within 1% of each other) and
+its several-stream figures the mean of two (8 Dec); upstream's are one pass on 4 Dec. "Previous version" is this
+branch's release of 4 Dec, on the same server and settings. Several-stream totals come from our own client (`--batch 4`, distinct prompts per stream); upstream's
 several-stream row was measured earlier with the clocks capped at 1227 MHz.
 
 ## The branches
