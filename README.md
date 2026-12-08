@@ -21,6 +21,23 @@ output; 3.35% of its tokens could never be drafted before). This version adds th
 | this fork, 2 cards | 149.3 | 308.1 | 333.4 | 1897 | 20.5 s | 129.1 |
 | upstream's build, 2 cards | 124.6 | 227.5 | 244.8 | 1780 | 21.8 s | 120.4 |
 
+## Against upstream's q4e engine
+
+Upstream's own Qwen4 engine, q4e (Megla123/Scream-P100 `engine-q4e`, commit `fa7d3db`, built with its `build.sh` and
+run with its release profiles), measured in the same window on the same server and settings as this fork (stock
+clocks, 175 W, `bench.py`, two interleaved passes; its one-chat profile against this fork with `--batch 1`, so each runs
+one conversation in its fastest mode):
+
+| 2 cards, one conversation, tokens/s | fresh | code edits | doc edits | 39K read | write after read |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| upstream's q4e, one-chat profile (`--batch 1`) | **158.3** | **321.1** | **339.2** | **2123** | 129.0 |
+| upstream's q4e, four-chat profile (`--batch 4`) | 158.1 | 321.1 | 339.4 | 1982 | 129.0 |
+| this fork, 2 cards | 149.2 | 307.4 | 332.2 | 1880 | **130.4** |
+
+On two cards q4e is the faster engine for one conversation: 6% on fresh text, 2-4% on edits and 11% on long reads; this
+fork is level writing after the long read. q4e holds 74 GiB of system RAM against this fork's 33 GiB, loads in 180-190 s
+against about 100 s, and runs on two cards only. On three cards (above) this fork reaches 159.5 fresh, 337 / 357 on edits and 2179 on the long read, ahead of q4e's two-card figures on every test (fresh, both edits, the long read and writing after it).
+
 ## What changed in this version
 
 | tokens/s | previous version | this version | change |
